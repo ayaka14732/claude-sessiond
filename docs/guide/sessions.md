@@ -36,7 +36,7 @@
 
 ## 消息
 
-`POST /sessions/{id}/messages` 发送一条消息。`wait: true` 使请求等到吸收这条消息的回合结束，并返回该回合的结果；`timeout` 秒内没有结束时先返回 `timed_out`。`interrupt: true` 先中断进行中的回合。中断只结束主会话的回合，后台任务、子智能体与尚未被吸收的消息不受影响。
+`POST /sessions/{id}/messages` 发送一条消息，可以用 `images` 附带图片，与在 CLI 中粘贴图片相同。`wait: true` 使请求等到吸收这条消息的回合结束，并返回该回合的结果；`timeout` 秒内没有结束时先返回 `timed_out`。`interrupt: true` 先中断进行中的回合。中断只结束主会话的回合，后台任务、子智能体与尚未被吸收的消息不受影响。
 
 回合进行中发出的消息在当前工具调用结束时被当前回合吸收。每条消息的状态可以通过 `GET /sessions/{id}/messages` 查询：
 

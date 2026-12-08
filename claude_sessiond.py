@@ -23,7 +23,7 @@ from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import uvicorn
 from claude_agent_sdk import (
@@ -251,8 +251,14 @@ class Account(NewAccount):
         """What the API shows: no secrets, and only the names of extra variables."""
         return {'name': self.name, 'kind': self.kind, 'env': sorted(self.env), 'available': self.available(), 'limited': self.limited, 'limited_until': self.limited_until, 'sessions': sessions}
 
+class Image(BaseModel):
+    """An image attached to a message, passed to the CLI as a base64 `image` content block."""
+    media_type: Literal['image/png', 'image/jpeg', 'image/gif', 'image/webp']
+    data: str
+
 class SendMessage(BaseModel):
     text: str
+    images: list[Image] = []
     wait: bool = False
     timeout: float | None = None
     interrupt: bool = False
@@ -681,19 +687,23 @@ class Session:
                 self.sent[u]['state'] = 'done'
 
     # User actions
-    async def send(self, text: str) -> tuple[str, asyncio.Future]:
+    async def send(self, text: str, images: list[Image] = []) -> tuple[str, asyncio.Future]:
         u = str(uuid.uuid4())
         future = asyncio.get_running_loop().create_future()
         self.outstanding[u] = future
-        self.sent[u] = {'uuid': u, 'text': text, 'time': time.time(), 'state': 'queued', 'checkpoint': None}
+        self.sent[u] = {'uuid': u, 'text': text, 'images': len(images), 'time': time.time(), 'state': 'queued', 'checkpoint': None}
         while len(self.sent) > SENT_HISTORY:
             del self.sent[next(iter(self.sent))]
-        msg = {'type': 'user', 'message': {'role': 'user', 'content': text}, 'parent_tool_use_id': None, 'uuid': u}
+        # With images the content is a list of blocks, images first, as the CLI itself sends a pasted image.
+        content: str | list[dict[str, Any]] = text
+        if images:
+            content = [{'type': 'image', 'source': {'type': 'base64', 'media_type': i.media_type, 'data': i.data}} for i in images] + ([{'type': 'text', 'text': text}] if text else [])
+        msg = {'type': 'user', 'message': {'role': 'user', 'content': content}, 'parent_tool_use_id': None, 'uuid': u}
 
         async def one() -> AsyncIterator[dict[str, Any]]:
             yield msg
 
-        self.emit('sent', {'uuid': u, 'text': text})
+        self.emit('sent', {'uuid': u, 'text': text, 'images': len(images)})
         self.set_status()
         await self.client.query(one(), session_id=self.id)
         return u, future
@@ -1029,8 +1039,8 @@ def create_app(daemon: Daemon, token: str | None, allowed_hosts: set[str]) -> Fa
         except Exception as e:
             raise HTTPException(502, f'failed to start claude: {e!r}')
 
-    async def deliver(s: Session, text: str, wait: bool, timeout: float | None) -> dict[str, Any]:
-        u, future = await s.send(text)
+    async def deliver(s: Session, text: str, wait: bool, timeout: float | None, images: list[Image] = []) -> dict[str, Any]:
+        u, future = await s.send(text, images)
         if not wait:
             return {'uuid': u}
         try:
@@ -1151,7 +1161,7 @@ def create_app(daemon: Daemon, token: str | None, allowed_hosts: set[str]) -> Fa
         await start_or_409(s, body.force)
         if body.interrupt and s.status in ('running', 'waiting'):
             await s.interrupt()
-        return await deliver(s, body.text, body.wait, body.timeout)
+        return await deliver(s, body.text, body.wait, body.timeout, body.images)
 
     @app.get('/sessions/{session_id}/messages')
     async def sent_messages(session_id: str) -> list[dict[str, Any]]:
