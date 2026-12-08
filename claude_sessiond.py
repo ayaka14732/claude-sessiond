@@ -84,6 +84,11 @@ CRON_TOOLS = ('CronCreate', 'CronDelete', 'ScheduleWakeup')
 CRON_GRACE = 120.0
 # Credentials in the daemon's environment take precedence over a sign-in stored in the config directory.
 CREDENTIAL_ENV = ('ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN')
+# Who an OAuth credential belongs to, asked with its access token (see "Login" in docs/design.md).
+PROFILE_URL = 'https://api.anthropic.com/api/oauth/profile'
+PROFILE_TIMEOUT = 10.0
+# How long a failed lookup of an account's identity waits before it is tried again: the account list is polled.
+PROFILE_RETRY = 300.0
 
 def to_jsonable(o: Any) -> Any:
     """Serialize SDK dataclasses losslessly, tagging each with its class name under `_type`."""
@@ -247,9 +252,36 @@ class Account(NewAccount):
                 base = {}
         return base | self.env
 
-    def public(self, sessions: int) -> dict[str, Any]:
+    def oauth_credential(self) -> tuple[str, str] | None:
+        """The OAuth access token the account's sessions run with, and a key that changes only with a new sign-in (the refresh token where there is one). None for an API key, or when there is no readable credential."""
+        match self.kind:
+            case 'oauth_token':
+                return self.oauth_token, self.oauth_token
+            case 'api_key':
+                return None
+            case 'inherited':
+                if token := os.environ.get('CLAUDE_CODE_OAUTH_TOKEN'):
+                    return token, token
+                if os.environ.get('ANTHROPIC_API_KEY'):
+                    return None
+        # The CLI's own credential store; on Linux a file, on macOS the keychain, which is not read here.
+        directory = Path(self.storage) if self.kind == 'login' else config_dir()
+        try:
+            oauth = json.loads((directory / '.credentials.json').read_text())['claudeAiOauth']
+            return oauth['accessToken'], oauth.get('refreshToken') or oauth['accessToken']
+        except (OSError, ValueError, KeyError):
+            return None
+
+    def public(self, sessions: int, identity: dict[str, Any] | None) -> dict[str, Any]:
         """What the API shows: no secrets, and only the names of extra variables."""
-        return {'name': self.name, 'kind': self.kind, 'env': sorted(self.env), 'available': self.available(), 'limited': self.limited, 'limited_until': self.limited_until, 'sessions': sessions}
+        return {'name': self.name, 'kind': self.kind, 'env': sorted(self.env), 'available': self.available(), 'limited': self.limited, 'limited_until': self.limited_until, 'sessions': sessions, 'identity': identity}
+
+def fetch_identity(token: str) -> dict[str, Any]:
+    request = urllib.request.Request(PROFILE_URL, headers={'Authorization': f'Bearer {token}', 'anthropic-beta': 'oauth-2025-04-20'})
+    with urllib.request.urlopen(request, timeout=PROFILE_TIMEOUT) as response:
+        profile = json.load(response)
+    organization = profile.get('organization') or {}
+    return {'email': profile['account']['email'], 'organization': organization.get('name'), 'plan': organization.get('plan_display_name') or organization.get('organization_type')}
 
 class Image(BaseModel):
     """An image attached to a message, passed to the CLI as a base64 `image` content block."""
@@ -912,6 +944,8 @@ class Daemon:
         self.logins: dict[str, Login] = {}
         # Each account signed in over the API keeps its credentials in a directory here.
         self.logins_dir = state_path.with_name('logins')
+        # Account name -> (credential key, identity or None, time of the lookup).
+        self.identities: dict[str, tuple[str, dict[str, Any] | None, float]] = {}
 
     def load(self) -> None:
         if self.accounts_path.exists():
@@ -932,6 +966,30 @@ class Daemon:
 
     def account(self, name: str | None) -> Account | None:
         return next((a for a in self.accounts if a.name == name), None)
+
+    def identity(self, account: Account) -> dict[str, Any] | None:
+        """The identity last looked up for the account's current credential."""
+        credential = account.oauth_credential()
+        cached = self.identities.get(account.name)
+        return cached[1] if credential is not None and cached is not None and cached[0] == credential[1] else None
+
+    async def refresh_identity(self, account: Account) -> None:
+        """Look up who the account's credential belongs to, once per credential.
+
+        The access token expires after some hours and only a running `claude` process renews it, so a lookup can fail while the sign-in is still good; the identity found earlier for the same credential is then kept, and a failure is retried only after `PROFILE_RETRY`.
+        """
+        credential = account.oauth_credential()
+        if credential is None:
+            return
+        token, key = credential
+        cached = self.identities.get(account.name)
+        if cached is not None and cached[0] == key and (cached[1] is not None or time.time() - cached[2] < PROFILE_RETRY):
+            return
+        try:
+            identity = await asyncio.to_thread(fetch_identity, token)
+        except Exception:
+            identity = None
+        self.identities[account.name] = (key, identity, time.time())
 
     def choose_account(self, preferred: str | None) -> Account:
         """The preferred account if it is available, else the first available one in order; when none is, the preferred one (or the default) all the same."""
@@ -1279,7 +1337,7 @@ def create_app(daemon: Daemon, token: str | None, allowed_hosts: set[str]) -> Fa
         return {'id': prompt_id, 'allow': body.allow}
 
     def public_account(account: Account) -> dict[str, Any]:
-        return account.public(sum(s.config.account == account.name for s in daemon.sessions.values()))
+        return account.public(sum(s.config.account == account.name for s in daemon.sessions.values()), daemon.identity(account))
 
     def check_account(name: str | None) -> None:
         if name is not None and daemon.account(name) is None:
@@ -1287,6 +1345,7 @@ def create_app(daemon: Daemon, token: str | None, allowed_hosts: set[str]) -> Fa
 
     @app.get('/accounts')
     async def accounts() -> list[dict[str, Any]]:
+        await asyncio.gather(*(daemon.refresh_identity(a) for a in daemon.accounts))
         return [public_account(a) for a in daemon.accounts]
 
     @app.post('/accounts', status_code=201)
@@ -1298,7 +1357,7 @@ def create_app(daemon: Daemon, token: str | None, allowed_hosts: set[str]) -> Fa
         account = Account(**body.model_dump())
         daemon.accounts.append(account)
         daemon.save_accounts()
-        return account.public(0)
+        return public_account(account)
 
     def get_account(name: str) -> Account:
         account = daemon.account(name)

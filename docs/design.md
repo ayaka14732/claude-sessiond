@@ -78,7 +78,7 @@ CLI 只在 dry run 的响应中给出 `filesChanged`、`insertions` 与 `deletio
 
 CLI 的凭据存储目录（Linux 上的 `.credentials.json`；macOS 钥匙串条目的名称也由它派生）在设置了 `CLAUDE_SECURESTORAGE_CONFIG_DIR` 时取该变量，否则取配置目录。守护进程据此为 `default` 以外的每个账号单独设置凭据存储目录，配置目录保持共用：若为每个账号单独设置 `CLAUDE_CONFIG_DIR`，会话记录与用户设置也会随之分开，切换账号后会话无法恢复。CLI 把这个变量传给自己启动的子进程。
 
-登录还把账号的身份（`oauthAccount`）写入配置目录的 `.claude.json`。为了不让其他账号的登录覆盖 `default` 的身份，这些登录的进程使用临时的 `CLAUDE_CONFIG_DIR`，登录结束后删除。`oauthAccount` 与会话实际使用的凭据属于不同账号时，会话照常以凭据所属的账号运行，CLI 也不改写 `oauthAccount`；`claude auth status` 显示的身份取自 `oauthAccount`，与凭据无关，因此要确认某份凭据属于哪个账号，应以它的 access token 查询 `/api/oauth/profile`。
+登录还把账号的身份（`oauthAccount`）写入配置目录的 `.claude.json`。为了不让其他账号的登录覆盖 `default` 的身份，这些登录的进程使用临时的 `CLAUDE_CONFIG_DIR`，登录结束后删除。`oauthAccount` 与会话实际使用的凭据属于不同账号时，会话照常以凭据所属的账号运行，CLI 也不改写 `oauthAccount`；`claude auth status` 显示的身份取自 `oauthAccount`，与凭据无关，因此要确认某份凭据属于哪个账号，应以它的 access token 查询 `/api/oauth/profile`。`GET /accounts` 中的 `identity` 即由此得到：`default` 与经 API 登录的账号读 CLI 的凭据文件（macOS 的钥匙串不读），`oauth_token` 账号用登记的 token。每份凭据只查一次，以 refresh token 区分，重新登录之后才重新查询。access token 只由运行中的 `claude` 进程续期，过期后查询失败，此时沿用此前查到的身份；从未查到时为 null，`PROFILE_RETRY` 秒后再试。`claude setup-token` 生成的 token 没有 `user:profile` 权限时同样查不到。
 
 ## 账号切换
 

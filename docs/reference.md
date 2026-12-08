@@ -44,7 +44,7 @@
 | `GET /prompts` | 所有会话中待回答的提示 |
 | `POST /sessions/{id}/prompts/{prompt_id}` | 回答提示，格式见[权限确认与提问](guide/sessions.md#权限确认与提问) |
 | `GET /transcripts` | 本机的会话记录（`?cwd=` 筛选），标明是否已托管、是否已归档、是否正被某个进程打开 |
-| `GET /accounts` | 账号及其状态：`kind`（`inherited`、`login`、`oauth_token` 或 `api_key`）、`env` 中的变量名、`available`、`limited`（`rate_limit` 或 `billing_error`）、`limited_until`、使用它的会话数 |
+| `GET /accounts` | 账号及其状态：`kind`（`inherited`、`login`、`oauth_token` 或 `api_key`）、`env` 中的变量名、`available`、`limited`（`rate_limit` 或 `billing_error`）、`limited_until`、使用它的会话数，以及凭据所属的身份 `identity`（`email`、`organization`、`plan`；API key 账号与查不到时为 null） |
 | `POST /accounts` | 登记账号：`name`，`oauth_token` 或 `api_key`，`env` |
 | `DELETE /accounts/{name}` | 删除账号（`default` 除外）及其登录凭据；使用它的会话下次启动时改用第一个可用的账号 |
 | `POST /accounts/{name}/reset` | 清除账号的不可用标记 |
