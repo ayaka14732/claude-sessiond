@@ -66,6 +66,8 @@ CLI 只在 dry run 的响应中给出 `filesChanged`、`insertions` 与 `deletio
 
 - 私有方法 `_query._send_control_request` 与私有属性 `client._transport._process.pid`（见“内存与持久化”）。
 - `GET /sessions/{id}/agents` 用 SDK 的私有函数 `_resolve_subagents_dir`、`_collect_agent_files` 与 `_read_agent_metadata_sidecar` 找到子智能体的会话记录并读取旁边的 `agent-<id>.meta.json`；SDK 的公开接口只给出子智能体的 ID。`meta` 的字段由 CLI 决定，守护进程原样转发。
+- `/history` 用 SDK 的私有函数 `_read_session_file`、`_parse_transcript_entries`、`_build_conversation_chain`、`_is_visible_message` 与 `_to_session_message` 读取会话记录。SDK 的 `get_session_messages` 沿 `parentUuid` 回溯，而压缩边界的 `parentUuid` 为空，压缩之前的消息只由它的 `logicalParentUuid` 指向，因此只能读到最近一次压缩之后的部分；守护进程在构建链之前把每个压缩边界的 `parentUuid` 设为 `logicalParentUuid`。压缩保留的消息仍在原来的位置，不在摘要之后重复写入。
+- 交接提醒（`--handoff-tokens`）依赖 CLI 的以下行为：在子智能体中触发的 hook，输入带 `agent_id`；子智能体的会话记录在 `<会话记录去掉 .jsonl>/subagents/` 下，名为 `agent-<agent_id>.jsonl`；上下文用量为最近一条助手消息 usage 中 `input_tokens`、`cache_creation_input_tokens`、`cache_read_input_tokens` 与 `output_tokens` 之和，与 VS Code 插件的用量显示相同。`PostToolUse` hook 触发时，CLI 可能还没有写入发出这次调用的助手消息；往前读到压缩边界时，边界之前的用量已不代表当前的上下文，此时视为未知，等下一次工具调用。
 - 带 `spare_background_tasks` 的 `interrupt` 控制请求，这个字段是 CLI 标为内部的字段。
 - `background_tasks_changed` 不被 SDK 解析为专门的类型，守护进程从通用 `SystemMessage` 的 `data['tasks']` 读取列表；每个回合开始时的 `init` 系统消息。
 - Stop hook 输入中的 `session_crons`，以及 CronCreate、CronDelete、ScheduleWakeup 结果的结构。

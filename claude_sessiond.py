@@ -49,12 +49,20 @@ from claude_agent_sdk import (
     delete_session,
     fork_session,
     get_session_info,
-    get_session_messages,
     get_subagent_messages,
     list_sessions,
     rename_session,
 )
-from claude_agent_sdk._internal.sessions import _collect_agent_files, _read_agent_metadata_sidecar, _resolve_subagents_dir
+from claude_agent_sdk._internal.sessions import (
+    _build_conversation_chain,
+    _collect_agent_files,
+    _is_visible_message,
+    _parse_transcript_entries,
+    _read_agent_metadata_sidecar,
+    _read_session_file,
+    _resolve_subagents_dir,
+    _to_session_message,
+)
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
@@ -78,6 +86,10 @@ CONTINUE_PROMPT = 'Continue from where you left off. Note: the previous turn sto
 LOGIN_TIMEOUT = 900.0
 # Account names that can sign in: each gets a directory of that name.
 LOGIN_NAME = re.compile(r'[A-Za-z0-9_-][A-Za-z0-9._-]*')
+# The largest single message the CLI may write. The SDK's default of 1 MiB ends the session's message reader as soon as a message carries a large image, such as a screenshot the agent reads; the API takes requests of up to 32 MB, so no message it accepts comes near this.
+MAX_MESSAGE_SIZE = 64 * 1024 * 1024
+# What an agent is told once its context passes --handoff-tokens. The daemon cannot know what a task wants done then, so it only reports, and leaves the decision to the agent's instructions.
+HANDOFF_NOTICE = 'Your context has reached {tokens:,} tokens. If your instructions say to stop and hand off at this point, do as they say; otherwise ignore this message.'
 # Tools that change the session's scheduled tasks, followed through their results between Stop hooks.
 CRON_TOOLS = ('CronCreate', 'CronDelete', 'ScheduleWakeup')
 # How long a one-shot scheduled task past its time still keeps the session awake: the CLI fires it once no turn is under way.
@@ -104,6 +116,65 @@ def to_jsonable(o: Any) -> Any:
     if o is None or isinstance(o, (str, int, float, bool)):
         return o
     return repr(o)
+
+def session_messages(session_id: str, cwd: str) -> list[dict[str, Any]]:
+    """A transcript's messages from its very start. The SDK's `get_session_messages` stops at the latest compaction: the compact boundary starts a new chain and names the message it follows only in `logicalParentUuid`, which the SDK does not follow. Linking each boundary to that message reads the turns before it as well; the messages a compaction preserves stay where they were written, so nothing is repeated. The summary a compaction leaves in place of the turns before it carries the boundary's `compactMetadata` as `compact`, which is null on every other message. A message a fork copied carries the CLI's `forkedFrom` (the source session and message) as `forked_from`: it has no file checkpoint in this session."""
+    content = _read_session_file(session_id, cwd)
+    if not content:
+        return []
+    entries = _parse_transcript_entries(content)
+    for e in entries:
+        if e.get('subtype') == 'compact_boundary' and not e.get('parentUuid'):
+            e['parentUuid'] = e.get('logicalParentUuid')
+    out: list[dict[str, Any]] = []
+    boundary: dict[str, Any] = {}
+    for e in _build_conversation_chain(entries):
+        if e.get('subtype') == 'compact_boundary':
+            boundary = e.get('compactMetadata') or {}
+        elif _is_visible_message(e):
+            out.append(to_jsonable(_to_session_message(e)) | {'compact': boundary if e.get('isCompactSummary') else None, 'forked_from': e.get('forkedFrom')})
+    return out
+
+def message_parent(session_id: str, cwd: str, message_uuid: str) -> str | None:
+    """The transcript entry a message follows, the last one a fork that stops before the message copies (`fork_session` copies up to and including the entry it is given); None for the first message."""
+    entry = next((e for e in _parse_transcript_entries(_read_session_file(session_id, cwd) or '') if e['uuid'] == message_uuid), None)
+    if entry is None:
+        raise HTTPException(404, f'no message {message_uuid} in the transcript')
+    return entry.get('parentUuid')
+
+def context_tokens(transcript: Path) -> int | None:
+    """The size of an agent's context as of its latest request: the input the request sent, cached or not, plus the output it produced, from the usage of the transcript's latest assistant message. Claude Code's own context gauge counts it the same way. Read from the end, since a transcript can be large.
+
+    The CLI may not have written the latest message yet, so this can lag a request behind. None when it is unknown, and when no request has been made since the latest compaction: the usage before the boundary measures a context that is gone."""
+    try:
+        f = transcript.open('rb')
+    except OSError:
+        return None
+    with f:
+        pos = f.seek(0, os.SEEK_END)
+        rest = b''
+        while pos > 0:
+            step = min(pos, 1 << 20)
+            pos -= step
+            f.seek(pos)
+            lines = (f.read(step) + rest).split(b'\n')
+            # The first line may continue in the chunk before.
+            rest = lines.pop(0) if pos > 0 else b''
+            for line in reversed(lines):
+                if b'"usage"' not in line and b'"compact_boundary"' not in line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if e.get('subtype') == 'compact_boundary':
+                    return None
+                message = e.get('message') or {}
+                usage = message.get('usage')
+                # Messages the CLI makes up itself, such as an API error, carry an empty usage.
+                if e.get('type') == 'assistant' and usage and message.get('model') != '<synthetic>':
+                    return usage.get('input_tokens', 0) + usage.get('cache_creation_input_tokens', 0) + usage.get('cache_read_input_tokens', 0) + usage.get('output_tokens', 0)
+    return None
 
 def config_dir() -> Path:
     """The Claude Code configuration directory, `CLAUDE_CONFIG_DIR` or `~/.claude`, as the SDK's session functions resolve it."""
@@ -203,6 +274,7 @@ class NewSession(SessionConfig):
     cwd: str | None = None
     resume: str | None = None
     fork: bool = False
+    fork_before: str | None = None
     force: bool = False
     prompt: str | None = None
     wait: bool = False
@@ -363,6 +435,8 @@ class Session:
         self.crons = crons or []
         # Cron tool calls awaiting their results, by tool use id.
         self.cron_calls: dict[str, ToolUseBlock] = {}
+        # The agents (subagent ids, '' for the main thread) told that their context passed --handoff-tokens, while it stays past it.
+        self.handoff_told: set[str] = set()
         self.last_result: dict[str, Any] | None = None
         self.cost_usd = 0.0
         self.applied_name: str | None = None
@@ -478,8 +552,9 @@ class Session:
             extra_args={'replay-user-messages': None} | ({'allow-dangerously-skip-permissions': None} if c.allow_bypass else {}),
             enable_file_checkpointing=c.checkpointing,
             cli_path=self.daemon.cli_path,
+            max_buffer_size=MAX_MESSAGE_SIZE,
             can_use_tool=self.can_use_tool,
-            hooks={'Stop': [HookMatcher(hooks=[self.on_stop])]},
+            hooks={'Stop': [HookMatcher(hooks=[self.on_stop])]} | ({'PostToolUse': [HookMatcher(hooks=[self.on_tool_used])]} if self.daemon.handoff_tokens else {}),
             env=account.environment(),
             resume=self.id if exists else None,
             session_id=None if exists else self.id,
@@ -823,6 +898,23 @@ class Session:
                 self.daemon.save()
         return {}
 
+    async def on_tool_used(self, data: HookInput, tool_use_id: str | None, context: HookContext) -> HookJSONOutput:
+        """With --handoff-tokens, tell the agent that made a tool call, the main thread or a subagent, once its context has passed the line. Told once while it stays past it: again only after a compaction has brought it back under. A subagent's hook input names it by `agent_id`, and its transcript lies beside the session's."""
+        agent = data.get('agent_id') or ''
+        transcript: Path | None = Path(data['transcript_path'])
+        if agent:
+            transcript = next((transcript.with_suffix('') / 'subagents').rglob(f'agent-{agent}.jsonl'), None)
+        tokens = await asyncio.to_thread(context_tokens, transcript) if transcript else None
+        if tokens is None:
+            return {}
+        if tokens < self.daemon.handoff_tokens:
+            self.handoff_told.discard(agent)
+            return {}
+        if agent in self.handoff_told:
+            return {}
+        self.handoff_told.add(agent)
+        return {'hookSpecificOutput': {'hookEventName': 'PostToolUse', 'additionalContext': HANDOFF_NOTICE.format(tokens=tokens)}}
+
     def on_cron_result(self, call: ToolUseBlock, result: Any) -> None:
         """Follow a change to the scheduled tasks made in a turn that may end without a Stop hook (interrupted or failed). Durable tasks are kept in the project, not in the process, and the Stop hook does not list them either."""
         if not isinstance(result, dict):
@@ -929,9 +1021,10 @@ def post_json(url: str, payload: dict[str, Any], token: str | None) -> None:
         response.read()
 
 class Daemon:
-    def __init__(self, state_path: Path, idle_timeout: float, cli_path: str | None, prompt_timeout: float | None, webhook: str | None, webhook_token: str | None) -> None:
+    def __init__(self, state_path: Path, idle_timeout: float, cli_path: str | None, prompt_timeout: float | None, webhook: str | None, webhook_token: str | None, handoff_tokens: int = 0) -> None:
         self.state_path = state_path
         self.idle_timeout = idle_timeout
+        self.handoff_tokens = handoff_tokens
         self.cli_path = cli_path
         self.prompt_timeout = prompt_timeout
         self.webhook = webhook
@@ -1062,7 +1155,7 @@ def create_app(daemon: Daemon, token: str | None, allowed_hosts: set[str]) -> Fa
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         daemon.load()
-        tasks = [asyncio.create_task(daemon.reap())] + ([asyncio.create_task(daemon.deliver_webhooks())] if daemon.webhook is not None else [])
+        tasks = ([asyncio.create_task(daemon.reap())] if daemon.idle_timeout > 0 else []) + ([asyncio.create_task(daemon.deliver_webhooks())] if daemon.webhook is not None else [])
         yield
         for t in tasks:
             t.cancel()
@@ -1125,7 +1218,14 @@ def create_app(daemon: Daemon, token: str | None, allowed_hosts: set[str]) -> Fa
             if info is None:
                 raise HTTPException(404, f'no transcript for session {body.resume}')
             fields['cwd'] = fields['cwd'] or info.cwd
-            session_id = fork_session(body.resume, directory=fields['cwd'], title=body.name).session_id if body.fork else body.resume
+            if body.fork_before is not None:
+                # Nothing precedes the first message: the fork is a new, empty session.
+                parent = message_parent(body.resume, fields['cwd'], body.fork_before)
+                session_id = fork_session(body.resume, directory=fields['cwd'], up_to_message_id=parent, title=body.name).session_id if parent else str(uuid.uuid4())
+            elif body.fork:
+                session_id = fork_session(body.resume, directory=fields['cwd'], title=body.name).session_id
+            else:
+                session_id = body.resume
             if session_id in daemon.sessions:
                 hint = ' (archived; send it a message or unarchive it)' if daemon.sessions[session_id].archived else ''
                 raise HTTPException(409, f'session {session_id} is already hosted{hint}')
@@ -1279,17 +1379,15 @@ def create_app(daemon: Daemon, token: str | None, allowed_hosts: set[str]) -> Fa
     async def history(session_id: str, limit: int | None = None, offset: int = 0, before: str | None = None) -> list[Any]:
         """Page through a transcript that may still be growing. A negative `offset` counts from the end, and `before` takes the messages that precede the one with that uuid, so a client can read the latest messages and then earlier ones without knowing the length."""
         s = daemon.get(session_id)
-        if before is None and offset >= 0:
-            return to_jsonable(get_session_messages(s.id, directory=s.config.cwd, limit=limit, offset=offset))
-        messages = get_session_messages(s.id, directory=s.config.cwd)
+        messages = session_messages(s.id, s.config.cwd)
         if before is not None:
-            end = next((i for i, m in enumerate(messages) if m.uuid == before), None)
+            end = next((i for i, m in enumerate(messages) if m['uuid'] == before), None)
             if end is None:
                 raise HTTPException(404, f'no message {before} in the transcript')
             messages = messages[:end]
-            return to_jsonable(messages if limit is None else messages[max(0, len(messages) - limit):])
+            return messages if limit is None else messages[max(0, len(messages) - limit):]
         messages = messages[offset:]
-        return to_jsonable(messages if limit is None else messages[:limit])
+        return messages if limit is None else messages[:limit]
 
     @app.get('/sessions/{session_id}/agents')
     async def agents(session_id: str) -> list[dict[str, Any]]:
@@ -1441,7 +1539,8 @@ def main() -> None:
     p.add_argument('--port', type=int, default=8790)
     p.add_argument('--token', default=os.environ.get('SESSIOND_TOKEN'), help='require "Authorization: Bearer <token>" (default: $SESSIOND_TOKEN)')
     p.add_argument('--allow-host', action='append', default=[], help='extra Host header value to accept (DNS-rebinding guard)')
-    p.add_argument('--idle-timeout', type=float, default=1800.0, help='seconds an idle session keeps its claude process')
+    p.add_argument('--idle-timeout', type=float, default=1800.0, help='seconds an idle session keeps its claude process (0: until stopped)')
+    p.add_argument('--handoff-tokens', type=int, default=0, help='tell an agent (main thread or subagent) once its context passes this many tokens, so instructions can have it hand off (0: off)')
     p.add_argument('--prompt-timeout', type=float, default=3600.0, help='seconds a permission prompt or question waits for an answer before it is declined (0: wait forever)')
     p.add_argument('--webhook', default=os.environ.get('SESSIOND_WEBHOOK'), help='URL to POST prompt, prompt_resolved, result and error notifications to (default: $SESSIOND_WEBHOOK)')
     p.add_argument('--webhook-token', default=os.environ.get('SESSIOND_WEBHOOK_TOKEN'), help='bearer token sent with webhook requests (default: $SESSIOND_WEBHOOK_TOKEN)')
@@ -1452,7 +1551,7 @@ def main() -> None:
     # The callback still receives AskUserQuestion in bypassPermissions mode, so the SDK's warning does not apply here.
     warnings.filterwarnings('ignore', message='can_use_tool will not be invoked')
     scrub_environment(args.keep_env)
-    daemon = Daemon(args.state, args.idle_timeout, args.cli_path, args.prompt_timeout or None, args.webhook, args.webhook_token)
+    daemon = Daemon(args.state, args.idle_timeout, args.cli_path, args.prompt_timeout or None, args.webhook, args.webhook_token, args.handoff_tokens)
     # Event streams never end on their own, so without a timeout a SIGTERM waits on them forever and the sessions are never stopped.
     uvicorn.run(create_app(daemon, args.token, LOCAL_HOSTS | set(args.allow_host)), host=args.host, port=args.port, log_level='warning', timeout_graceful_shutdown=5)
 

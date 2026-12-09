@@ -9,7 +9,8 @@
 | `--host`、`--port` | `127.0.0.1`、`8790` | 监听地址 |
 | `--token` | `$SESSIOND_TOKEN` | 设置后，所有请求必须带 `Authorization: Bearer <token>` 或查询参数 `?token=` |
 | `--allow-host` | 无 | 额外接受的 Host 头（以及非 GET 请求的 Origin 头中的主机名），可重复指定 |
-| `--idle-timeout` | `1800` | 会话空闲多少秒后进入休眠 |
+| `--idle-timeout` | `1800` | 会话空闲多少秒后进入休眠；`0` 表示不自动休眠 |
+| `--handoff-tokens` | `0` | 智能体（主会话或子智能体）的上下文超过这么多 token 时提醒它一次，见[交接提醒](guide/sessions.md#交接提醒)；`0` 表示不提醒 |
 | `--prompt-timeout` | `3600` | 提示最多等待多少秒，超时按拒绝处理；`0` 表示一直等待 |
 | `--webhook`、`--webhook-token` | `$SESSIOND_WEBHOOK`、`$SESSIOND_WEBHOOK_TOKEN` | 通知的目标地址与随通知发送的 bearer token |
 | `--state` | `~/.local/state/claude-sessiond/sessions.json` | 状态文件：托管的会话、会话选项、事件序号与归档状态；账号保存在同一目录的 `accounts.json` 中，经 API 登录的账号的凭据保存在同一目录的 `logins/<账号名>/` 中 |
@@ -22,7 +23,7 @@
 | --- | --- |
 | `GET /health` | 托管的会话数与活跃进程数 |
 | `GET /sessions` | 托管的会话；`?include_archived=true` 时包括已归档的会话 |
-| `POST /sessions` | 新建会话，或用 `resume` 托管已有的会话记录（`fork: true` 时先复制）；可以用 `prompt` 同时发送第一条消息 |
+| `POST /sessions` | 新建会话，或用 `resume` 托管已有的会话记录（`fork: true` 时先复制；`fork_before` 为消息的 uuid 时只复制这条消息之前的对话）；可以用 `prompt` 同时发送第一条消息 |
 | `GET /sessions/{id}` | 状态、选项、标题（`title`：会话记录的自定义标题或 CLI 生成的标题，没有时为第一条消息，会话记录尚不存在时为 null）、待回答的提示、运行中的后台任务（`background_tasks`，CLI 最近一次 `background_tasks_changed` 系统消息中的 `tasks`）、会话内的定时任务（`crons`，每项含 `id`、`schedule`、`recurring`、`prompt`、一次性定时任务的触发时间 `fires_at` 与标明 ScheduleWakeup 的 `wakeup`，未知的字段为 null；休眠时 `background_tasks` 为空，`crons` 只保留下次启动时 CLI 会恢复的定时任务）、上一回合的结果，以及本次守护进程运行期间的累计费用 |
 | `PATCH /sessions/{id}` | 修改 `name`（同时写入会话记录的标题）、`model` 与 `permission_mode`（活跃时立即生效）、`effort` 与 `account`（下次启动时生效） |
 | `DELETE /sessions/{id}` | 停止并不再托管；`?purge=true` 时同时删除会话记录及 CLI 为该会话保留的文件（见[归档与删除](guide/sessions.md#归档与删除)） |
@@ -35,7 +36,7 @@
 | `POST /sessions/{id}/archive`、`/unarchive` | 归档或取消归档 |
 | `GET /sessions/{id}/events` | SSE 事件流；`?after=<seq>` 或 `Last-Event-ID` 从指定位置之后续传 |
 | `GET /sessions/{id}/log` | JSON 形式的同一事件流；`?after=<seq>&wait=<秒>` 长轮询，最长 60 秒 |
-| `GET /sessions/{id}/history` | 会话记录中的完整历史，休眠的会话同样可读；`?limit=&offset=` 分页，`offset` 为负数时从末尾算起，例如 `?offset=-200` 取最后 200 条；`?before=<uuid>&limit=` 取这条消息之前的 `limit` 条，会话记录仍在增长时也不会错位 |
+| `GET /sessions/{id}/history` | 会话记录中的完整历史，休眠的会话同样可读，压缩过的会话包括压缩之前的对话；压缩留下的摘要消息的 `compact` 为压缩边界的 `compactMetadata`（含 `trigger`：`auto` 或 `manual`），其他消息为 null；分支时复制来的消息的 `forked_from` 为 CLI 记录的来源（`sessionId` 与 `messageUuid`），这些消息在本会话中没有文件检查点，其他消息为 null；`?limit=&offset=` 分页，`offset` 为负数时从末尾算起，例如 `?offset=-200` 取最后 200 条；`?before=<uuid>&limit=` 取这条消息之前的 `limit` 条，会话记录仍在增长时也不会错位 |
 | `GET /sessions/{id}/agents` | 会话的子智能体，包括子智能体派生的子智能体；每项含 `agent_id`、会话记录的修改时间 `modified` 与 CLI 写在会话记录旁的元数据 `meta`（原样转发，例如派生它的 Agent 调用 `toolUseId`、派生它的子智能体 `parentAgentId`、`agentType`、`name`、`description`、`finished`），休眠的会话同样可读 |
 | `GET /sessions/{id}/agents/{agent_id}/history` | 一个子智能体的会话记录；`?limit=&offset=` 分页，`offset` 不能为负数 |
 | `GET /sessions/{id}/context` | 上下文用量，仅限活跃的会话 |
@@ -53,7 +54,7 @@
 | `GET /accounts/{name}/login/open` | 302 重定向到进行中的登录的授权地址，供浏览器直接打开；需要 token 时用查询参数 `?token=` |
 | `DELETE /accounts/{name}/login` | 取消进行中的登录 |
 
-新建会话时，除 `cwd`（新建时必填）、`resume`、`fork`、`force`、`prompt`、`wait`、`timeout` 外，以下字段决定 `claude` 进程的启动方式，并保存在状态文件中：`name`、`model`、`permission_mode`、`effort`、`append_system_prompt`（追加到 Claude Code 系统提示词之后）、`allowed_tools`、`disallowed_tools`、`add_dirs`、`max_budget_usd`、`partial_messages`（输出逐 token 的 `StreamEvent`）、`allow_bypass`（缺省为真）、`checkpointing`（缺省为真）、`account`（缺省为第一个可用的账号）。
+新建会话时，除 `cwd`（新建时必填）、`resume`、`fork`、`fork_before`、`force`、`prompt`、`wait`、`timeout` 外，以下字段决定 `claude` 进程的启动方式，并保存在状态文件中：`name`、`model`、`permission_mode`、`effort`、`append_system_prompt`（追加到 Claude Code 系统提示词之后）、`allowed_tools`、`disallowed_tools`、`add_dirs`、`max_budget_usd`、`partial_messages`（输出逐 token 的 `StreamEvent`）、`allow_bypass`（缺省为真）、`checkpointing`（缺省为真）、`account`（缺省为第一个可用的账号）。
 
 常见错误：400 表示参数无效，例如 `cwd` 不是已存在的目录或账号不存在；404 表示会话、消息或提示不存在；409 表示状态冲突，例如会话正被其他进程打开、消息已被吸收或目标消息不是检查点；502 表示 `claude` 进程无法启动。
 
