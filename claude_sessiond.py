@@ -123,9 +123,12 @@ def session_messages(session_id: str, cwd: str) -> list[dict[str, Any]]:
     if not content:
         return []
     entries = _parse_transcript_entries(content)
+    uuids = {e['uuid'] for e in entries}
     for e in entries:
         if e.get('subtype') == 'compact_boundary' and not e.get('parentUuid'):
-            e['parentUuid'] = e.get('logicalParentUuid')
+            parent = e.get('logicalParentUuid')
+            # The CLI sometimes names a message it never wrote; the last message the compaction preserved is then the one before the boundary.
+            e['parentUuid'] = parent if parent in uuids else ((e.get('compactMetadata') or {}).get('preservedSegment') or {}).get('tailUuid')
     out: list[dict[str, Any]] = []
     boundary: dict[str, Any] = {}
     for e in _build_conversation_chain(entries):
