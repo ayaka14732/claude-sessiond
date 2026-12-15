@@ -20,7 +20,7 @@ import urllib.request
 import uuid
 import warnings
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -49,25 +49,32 @@ from claude_agent_sdk import (
     delete_session,
     fork_session,
     get_session_info,
-    get_subagent_messages,
     list_sessions,
     rename_session,
 )
 from claude_agent_sdk._internal.sessions import (
     _build_conversation_chain,
+    _build_subagent_chain,
     _collect_agent_files,
     _is_visible_message,
+    _parent_ids_from_agent_metadata,
     _parse_transcript_entries,
     _read_agent_metadata_sidecar,
     _read_session_file,
+    _resolve_session_file_path,
     _resolve_subagents_dir,
     _to_session_message,
 )
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 
 EVENT_BUFFER = 5000
+# How much of a transcript's end a page of its messages is first looked for in; widened until the page is complete.
+PAGE_WINDOW = 1 << 20
+# Messages a page must have before it in the part read, so that a response with parallel tool calls at its start is not cut: the SDK puts those back in order only when it sees all of them.
+PAGE_MARGIN = 50
 # Event numbers handed out ahead of the state file: it always holds a `seq` no event has reached, so numbering after a crash resumes above every event a client saw.
 SEQ_RESERVE = 1000
 SENT_HISTORY = 1000
@@ -117,12 +124,8 @@ def to_jsonable(o: Any) -> Any:
         return o
     return repr(o)
 
-def session_messages(session_id: str, cwd: str) -> list[dict[str, Any]]:
-    """A transcript's messages from its very start. The SDK's `get_session_messages` stops at the latest compaction: the compact boundary starts a new chain and names the message it follows only in `logicalParentUuid`, which the SDK does not follow. Linking each boundary to that message reads the turns before it as well; the messages a compaction preserves stay where they were written, so nothing is repeated. The summary a compaction leaves in place of the turns before it carries the boundary's `compactMetadata` as `compact`, which is null on every other message. A message a fork copied carries the CLI's `forkedFrom` (the source session and message) as `forked_from`: it has no file checkpoint in this session."""
-    content = _read_session_file(session_id, cwd)
-    if not content:
-        return []
-    entries = _parse_transcript_entries(content)
+def conversation(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The messages of a session's transcript from its very start, as transcript entries. The SDK's `get_session_messages` stops at the latest compaction: the compact boundary starts a new chain and names the message it follows only in `logicalParentUuid`, which the SDK does not follow. Linking each boundary to that message reads the turns before it as well; the messages a compaction preserves stay where they were written, so nothing is repeated. The summary a compaction leaves in place of the turns before it gets the boundary's `compactMetadata` as `compact`."""
     uuids = {e['uuid'] for e in entries}
     for e in entries:
         if e.get('subtype') == 'compact_boundary' and not e.get('parentUuid'):
@@ -135,8 +138,64 @@ def session_messages(session_id: str, cwd: str) -> list[dict[str, Any]]:
         if e.get('subtype') == 'compact_boundary':
             boundary = e.get('compactMetadata') or {}
         elif _is_visible_message(e):
-            out.append(to_jsonable(_to_session_message(e)) | {'compact': boundary if e.get('isCompactSummary') else None, 'forked_from': e.get('forkedFrom')})
+            out.append(e | {'compact': boundary} if e.get('isCompactSummary') else e)
     return out
+
+def subagent_conversation(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [e for e in _build_subagent_chain(entries) if e.get('type') in ('user', 'assistant')]
+
+# Picks the conversation out of a transcript's entries in file order.
+Build = Callable[[list[dict[str, Any]]], list[dict[str, Any]]]
+
+def widening(transcript: Path, build: Build, before: str | None = None) -> Iterator[tuple[list[dict[str, Any]], bool]]:
+    """The end of a transcript's messages, as transcript entries, read from a growing part of the file's end, and whether that is all of them. A transcript can be large, and an entry is always written after the one it follows, so the conversation within the end of the file is the end of the whole conversation. With `before`, the messages up to that one, which is not included."""
+    with transcript.open('rb') as f:
+        end = f.seek(0, os.SEEK_END)
+        if before is not None:
+            f.seek(0)
+            end = entry_end(f.read(end), before)
+        window = PAGE_WINDOW
+        while True:
+            start = max(0, end - window)
+            f.seek(start)
+            data = f.read(end - start)
+            if start > 0:
+                # The window starts in the middle of a line.
+                data = data[data.find(b'\n') + 1:]
+            messages = build(_parse_transcript_entries(data.decode(errors='replace')))
+            if before is not None:
+                messages = messages[:next((i for i, m in enumerate(messages) if m['uuid'] == before), 0)]
+            yield messages, start == 0
+            if start == 0:
+                return
+            window *= 4
+
+def read_page(transcript: Path, build: Build, limit: int | None, offset: int, before: str | None) -> list[dict[str, Any]]:
+    """A page of a transcript's messages; see `/history` for the paging."""
+    if before is not None:
+        wanted, offset = limit, -limit if limit else 0
+    else:
+        wanted = -offset if offset < 0 else None
+    messages = next(m for m, whole in widening(transcript, build, before) if whole or wanted is not None and len(m) >= wanted + PAGE_MARGIN)
+    return messages[offset:][:limit]
+
+def read_after(transcript: Path, build: Build, after: str) -> list[dict[str, Any]]:
+    """The messages that follow the one with the uuid `after`."""
+    for messages, _ in widening(transcript, build):
+        for i, m in enumerate(messages):
+            if m['uuid'] == after:
+                return messages[i + 1:]
+    raise HTTPException(404, f'no message {after} in the transcript')
+
+def entry_end(data: bytes, message_uuid: str) -> int:
+    """Where the line of the transcript entry with this uuid ends. Other entries can mention the uuid, and their tool results can hold any JSON, so a match counts only as the entry's own."""
+    at = len(data)
+    while (at := data.rfind(b'"uuid":' + json.dumps(message_uuid).encode(), 0, at)) >= 0:
+        line_end = data.find(b'\n', at)
+        line_end = len(data) if line_end < 0 else line_end
+        if any(e['uuid'] == message_uuid for e in _parse_transcript_entries(data[data.rfind(b'\n', 0, at) + 1:line_end].decode(errors='replace'))):
+            return line_end
+    raise HTTPException(404, f'no message {message_uuid} in the transcript')
 
 def message_parent(session_id: str, cwd: str, message_uuid: str) -> str | None:
     """The transcript entry a message follows, the last one a fork that stops before the message copies (`fork_session` copies up to and including the entry it is given); None for the first message."""
@@ -462,19 +521,30 @@ class Session:
         self.tick.set()
         self.tick = asyncio.Event()
 
-    def events_after(self, cursor: int) -> list[dict[str, Any]]:
-        return [e for e in self.events if e['seq'] > cursor]
+    def events_after(self, cursor: int, subagents: bool = True) -> list[dict[str, Any]]:
+        """The buffered events after `cursor`, without the messages of subagents if not `subagents`. The numbering then has gaps, so a client cannot tell from it that events have left the buffer; a `missed` event in their place says so."""
+        events = [e for e in self.events if e['seq'] > cursor]
+        if subagents:
+            return events
+        oldest = events[0]['seq'] if events else self.seq + 1
+        missed = [{'seq': oldest - 1, 'time': time.time(), 'kind': 'missed', 'data': {'after': cursor}}] if oldest > cursor + 1 else []
+        return missed + [e for e in events if e['kind'] != 'message' or not e['data'].get('parent_tool_use_id')]
 
-    async def wait_events(self, cursor: int, timeout: float) -> list[dict[str, Any]]:
-        tick = self.tick
-        batch = self.events_after(cursor)
-        if batch:
-            return batch
-        try:
-            await asyncio.wait_for(tick.wait(), timeout)
-        except TimeoutError:
-            pass
-        return self.events_after(cursor)
+    async def wait_events(self, cursor: int, timeout: float, subagents: bool = True) -> tuple[list[dict[str, Any]], int]:
+        """Events after `cursor`, waiting up to `timeout` for one, and the `seq` they are complete up to."""
+        deadline = time.monotonic() + timeout
+        while True:
+            tick = self.tick
+            batch = self.events_after(cursor, subagents)
+            remaining = deadline - time.monotonic()
+            if batch or remaining <= 0:
+                return batch, max(cursor, self.seq)
+            # Nothing up to here is for this client; looking at it again for every new event would add up.
+            cursor = max(cursor, self.seq)
+            try:
+                await asyncio.wait_for(tick.wait(), remaining)
+            except TimeoutError:
+                pass
 
     def set_status(self, status: str | None = None) -> None:
         if status is None:
@@ -1183,6 +1253,9 @@ def create_app(daemon: Daemon, token: str | None, allowed_hosts: set[str]) -> Fa
                 return JSONResponse({'detail': 'unauthorized'}, status_code=401)
         return await call_next(request)
 
+    # Event streams are left alone.
+    app.add_middleware(GZipMiddleware, compresslevel=5)
+
     async def start_or_409(s: Session, force: bool) -> None:
         try:
             await s.ensure_started(force)
@@ -1355,7 +1428,7 @@ def create_app(daemon: Daemon, token: str | None, allowed_hosts: set[str]) -> Fa
         return s.summary()
 
     @app.get('/sessions/{session_id}/events')
-    async def events(session_id: str, request: Request, after: int | None = None) -> StreamingResponse:
+    async def events(session_id: str, request: Request, after: int | None = None, subagents: bool = True) -> StreamingResponse:
         s = daemon.get(session_id)
         cursor = after if after is not None else int(request.headers.get('last-event-id', 0))
 
@@ -1363,37 +1436,31 @@ def create_app(daemon: Daemon, token: str | None, allowed_hosts: set[str]) -> Fa
             nonlocal cursor
             yield ': connected\n\n'
             while daemon.sessions.get(session_id) is s and not await request.is_disconnected():
-                batch = await s.wait_events(cursor, SSE_KEEPALIVE)
+                batch, cursor = await s.wait_events(cursor, SSE_KEEPALIVE, subagents)
                 if not batch:
                     yield ': keepalive\n\n'
                 for e in batch:
                     yield f"id: {e['seq']}\nevent: {e['kind']}\ndata: {json.dumps(e, ensure_ascii=False)}\n\n"
-                    cursor = e['seq']
 
         return StreamingResponse(stream(), media_type='text/event-stream', headers={'Cache-Control': 'no-cache'})
 
     @app.get('/sessions/{session_id}/log')
-    async def log(session_id: str, after: int = 0, wait: float = 0.0) -> dict[str, Any]:
+    async def log(session_id: str, after: int = 0, wait: float = 0.0, subagents: bool = True) -> JSONResponse:
         s = daemon.get(session_id)
-        batch = await s.wait_events(after, min(wait, 60.0))
-        return {'events': batch, 'seq': s.seq, 'status': s.status}
+        batch, _ = await s.wait_events(after, min(wait, 60.0), subagents)
+        return JSONResponse({'events': batch, 'seq': s.seq, 'status': s.status})
 
+    # Reading transcripts takes time; these three are plain functions so that they run on a thread, beside the sessions.
     @app.get('/sessions/{session_id}/history')
-    async def history(session_id: str, limit: int | None = None, offset: int = 0, before: str | None = None) -> list[Any]:
-        """Page through a transcript that may still be growing. A negative `offset` counts from the end, and `before` takes the messages that precede the one with that uuid, so a client can read the latest messages and then earlier ones without knowing the length."""
+    def history(session_id: str, limit: int | None = None, offset: int = 0, before: str | None = None) -> JSONResponse:
+        """Page through a transcript that may still be growing. A negative `offset` counts from the end, and `before` takes the messages that precede the one with that uuid, so a client can read the latest messages and then earlier ones without knowing the length. A message a fork copied carries the CLI's `forkedFrom` (the source session and message) as `forked_from`: it has no file checkpoint in this session."""
         s = daemon.get(session_id)
-        messages = session_messages(s.id, s.config.cwd)
-        if before is not None:
-            end = next((i for i, m in enumerate(messages) if m['uuid'] == before), None)
-            if end is None:
-                raise HTTPException(404, f'no message {before} in the transcript')
-            messages = messages[:end]
-            return messages if limit is None else messages[max(0, len(messages) - limit):]
-        messages = messages[offset:]
-        return messages if limit is None else messages[:limit]
+        path = _resolve_session_file_path(s.id, s.config.cwd)
+        page = read_page(path, conversation, limit, offset, before) if path else []
+        return JSONResponse([to_jsonable(_to_session_message(e)) | {'compact': e.get('compact'), 'forked_from': e.get('forkedFrom')} for e in page])
 
     @app.get('/sessions/{session_id}/agents')
-    async def agents(session_id: str) -> list[dict[str, Any]]:
+    def agents(session_id: str) -> list[dict[str, Any]]:
         """The session's subagents, nested ones included: each has a transcript of its own beside the session's, and a sidecar with what the CLI records about it (the Agent call that spawned it, the spawning subagent, its type, name and description). The SDK lists the ids but has no public way to read the sidecars."""
         s = daemon.get(session_id)
         base = _resolve_subagents_dir(s.id, s.config.cwd)
@@ -1402,9 +1469,16 @@ def create_app(daemon: Daemon, token: str | None, allowed_hosts: set[str]) -> Fa
         return [{'agent_id': agent_id, 'modified': path.stat().st_mtime, 'meta': _read_agent_metadata_sidecar(path) or {}} for agent_id, path in _collect_agent_files(base)]
 
     @app.get('/sessions/{session_id}/agents/{agent_id}/history')
-    async def agent_history(session_id: str, agent_id: str, limit: int | None = None, offset: int = 0) -> list[Any]:
+    def agent_history(session_id: str, agent_id: str, limit: int | None = None, offset: int = 0, before: str | None = None, after: str | None = None) -> JSONResponse:
+        """A subagent's transcript, paged like `/history`, or the messages that follow the one with the uuid `after`. The CLI sends no events for some nested subagents, so a client follows a running subagent here."""
         s = daemon.get(session_id)
-        return to_jsonable(get_subagent_messages(s.id, agent_id, directory=s.config.cwd, limit=limit, offset=offset))
+        base = _resolve_subagents_dir(s.id, s.config.cwd)
+        path = next((path for found, path in _collect_agent_files(base) if found == agent_id), None) if base else None
+        if path is None or not path.stat().st_size:
+            return JSONResponse([])
+        parents = _parent_ids_from_agent_metadata(_read_agent_metadata_sidecar(path))
+        page = read_after(path, subagent_conversation, after) if after is not None else read_page(path, subagent_conversation, limit, offset, before)
+        return JSONResponse([to_jsonable(_to_session_message(e, *parents)) for e in page])
 
     @app.get('/sessions/{session_id}/context')
     async def context(session_id: str) -> Any:

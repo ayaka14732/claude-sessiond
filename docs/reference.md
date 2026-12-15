@@ -34,11 +34,11 @@
 | `POST /sessions/{id}/interrupt` | 中断进行中的回合；后台任务与子智能体继续运行 |
 | `POST /sessions/{id}/start`、`/stop` | 启动进程或使会话休眠 |
 | `POST /sessions/{id}/archive`、`/unarchive` | 归档或取消归档 |
-| `GET /sessions/{id}/events` | SSE 事件流；`?after=<seq>` 或 `Last-Event-ID` 从指定位置之后续传 |
-| `GET /sessions/{id}/log` | JSON 形式的同一事件流；`?after=<seq>&wait=<秒>` 长轮询，最长 60 秒 |
+| `GET /sessions/{id}/events` | SSE 事件流；`?after=<seq>` 或 `Last-Event-ID` 从指定位置之后续传；`?subagents=false` 时不含子智能体的消息，见[事件](#事件) |
+| `GET /sessions/{id}/log` | JSON 形式的同一事件流；`?after=<seq>&wait=<秒>` 长轮询，最长 60 秒；`subagents` 与 `/events` 相同 |
 | `GET /sessions/{id}/history` | 会话记录中的完整历史，休眠的会话同样可读，压缩过的会话包括压缩之前的对话；压缩留下的摘要消息的 `compact` 为压缩边界的 `compactMetadata`（含 `trigger`：`auto` 或 `manual`），其他消息为 null；分支时复制来的消息的 `forked_from` 为 CLI 记录的来源（`sessionId` 与 `messageUuid`），这些消息在本会话中没有文件检查点，其他消息为 null；`?limit=&offset=` 分页，`offset` 为负数时从末尾算起，例如 `?offset=-200` 取最后 200 条；`?before=<uuid>&limit=` 取这条消息之前的 `limit` 条，会话记录仍在增长时也不会错位 |
 | `GET /sessions/{id}/agents` | 会话的子智能体，包括子智能体派生的子智能体；每项含 `agent_id`、会话记录的修改时间 `modified` 与 CLI 写在会话记录旁的元数据 `meta`（原样转发，例如派生它的 Agent 调用 `toolUseId`、派生它的子智能体 `parentAgentId`、`agentType`、`name`、`description`、`finished`），休眠的会话同样可读 |
-| `GET /sessions/{id}/agents/{agent_id}/history` | 一个子智能体的会话记录；`?limit=&offset=` 分页，`offset` 不能为负数 |
+| `GET /sessions/{id}/agents/{agent_id}/history` | 一个子智能体的会话记录；分页与 `/history` 相同；`?after=<uuid>` 取这条消息之后的全部消息，用于跟随运行中的子智能体 |
 | `GET /sessions/{id}/context` | 上下文用量，仅限活跃的会话 |
 | `GET /sessions/{id}/info` | CLI 的初始化信息，包括可用的斜杠命令（`commands`）、智能体（`agents`）、模型（`models`）、输出风格与 CLI 版本，仅限活跃的会话 |
 | `POST /sessions/{id}/tasks/{task_id}/stop` | 停止一个子智能体或后台任务；`task_id` 取自 `task_started` 系统消息，停止后 CLI 输出状态为终态的 `task_updated`，仅限活跃的会话 |
@@ -78,6 +78,8 @@
 | `error` | `claude` 进程出错：`error` |
 
 活跃会话在内存中保留最近 5000 个事件，休眠或归档时清空。
+
+子智能体的消息（`parent_tool_use_id` 不为 null 的 `message` 事件）通常占事件的绝大部分，可以用 `?subagents=false` 略去，需要时从 `/agents/{agent_id}/history` 读取；CLI 不为部分嵌套的子智能体输出消息事件，它们的消息只能从会话记录读取。略去之后 `seq` 不再连续，因此 `after` 之后的事件已有一部分不在内存中时，先返回一个 `kind` 为 `missed` 的事件，`seq` 为缺失的最后一个事件的序号，`data` 为 `{"after": …}`；此时应重新读取 `/history`。
 
 ## Webhook
 
