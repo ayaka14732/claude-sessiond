@@ -23,13 +23,14 @@ from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, BinaryIO, Literal
 
 import uvicorn
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
     ClaudeSDKClient,
+    ConversationResetMessage,
     EffortLevel,
     HookContext,
     HookInput,
@@ -127,11 +128,18 @@ def to_jsonable(o: Any) -> Any:
 def conversation(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The messages of a session's transcript from its very start, as transcript entries. The SDK's `get_session_messages` stops at the latest compaction: the compact boundary starts a new chain and names the message it follows only in `logicalParentUuid`, which the SDK does not follow. Linking each boundary to that message reads the turns before it as well; the messages a compaction preserves stay where they were written, so nothing is repeated. The summary a compaction leaves in place of the turns before it gets the boundary's `compactMetadata` as `compact`."""
     uuids = {e['uuid'] for e in entries}
+    prev_blocked: str | None = None
     for e in entries:
         if e.get('subtype') == 'compact_boundary' and not e.get('parentUuid'):
             parent = e.get('logicalParentUuid')
             # The CLI sometimes names a message it never wrote; the last message the compaction preserved is then the one before the boundary.
             e['parentUuid'] = parent if parent in uuids else ((e.get('compactMetadata') or {}).get('preservedSegment') or {}).get('tailUuid')
+        elif e.get('parentUuid') and e['parentUuid'] not in uuids and prev_blocked is not None and not e.get('isSidechain'):
+            # When a UserPromptSubmit hook blocks a queued prompt (`promptKept: false`), the CLI still points the following assistant entry's `parentUuid` at that unwritten prompt.
+            e['parentUuid'] = prev_blocked
+        if not e.get('isSidechain'):
+            ending = (e.get('promptSubmitEnding') or {}).get('ending') or {}
+            prev_blocked = e['uuid'] if e.get('subtype') == 'informational' and ending.get('kind') == 'blocked_by_hook' else None
     out: list[dict[str, Any]] = []
     boundary: dict[str, Any] = {}
     for e in _build_conversation_chain(entries):
@@ -152,8 +160,7 @@ def widening(transcript: Path, build: Build, before: str | None = None) -> Itera
     with transcript.open('rb') as f:
         end = f.seek(0, os.SEEK_END)
         if before is not None:
-            f.seek(0)
-            end = entry_end(f.read(end), before)
+            end = entry_end(f, end, before)
         window = PAGE_WINDOW
         while True:
             start = max(0, end - window)
@@ -187,15 +194,75 @@ def read_after(transcript: Path, build: Build, after: str) -> list[dict[str, Any
                 return messages[i + 1:]
     raise HTTPException(404, f'no message {after} in the transcript')
 
-def entry_end(data: bytes, message_uuid: str) -> int:
+def entry_end(f: BinaryIO, end: int, message_uuid: str) -> int:
     """Where the line of the transcript entry with this uuid ends. Other entries can mention the uuid, and their tool results can hold any JSON, so a match counts only as the entry's own."""
-    at = len(data)
-    while (at := data.rfind(b'"uuid":' + json.dumps(message_uuid).encode(), 0, at)) >= 0:
-        line_end = data.find(b'\n', at)
-        line_end = len(data) if line_end < 0 else line_end
-        if any(e['uuid'] == message_uuid for e in _parse_transcript_entries(data[data.rfind(b'\n', 0, at) + 1:line_end].decode(errors='replace'))):
-            return line_end
+    needle = json.dumps(message_uuid).encode()
+    pos = end
+    carry = b''
+    while pos > 0:
+        start = max(0, pos - PAGE_WINDOW)
+        f.seek(start)
+        buf = f.read(pos - start) + carry
+        if start > 0:
+            nl = buf.find(b'\n')
+            if nl < 0:
+                carry = buf
+                pos = start
+                continue
+            split = nl + 1
+            carry = buf[:split]
+            view = buf[split:]
+            base = start + split
+        else:
+            carry = b''
+            view = buf
+            base = 0
+        at = len(view)
+        while (at := view.rfind(needle, 0, at)) >= 0:
+            line_start = view.rfind(b'\n', 0, at) + 1
+            line_end = view.find(b'\n', at)
+            line_end = len(view) if line_end < 0 else line_end
+            if any(e['uuid'] == message_uuid for e in _parse_transcript_entries(view[line_start:line_end].decode(errors='replace'))):
+                return base + line_end
+        pos = start
     raise HTTPException(404, f'no message {message_uuid} in the transcript')
+
+def read_cost_state(transcript: Path) -> float:
+    """The latest cumulative `totalCostUSD` the CLI recorded in a transcript's `cost-state` entry, or 0.0 when none is present."""
+    try:
+        with transcript.open('rb') as f:
+            pos = f.seek(0, os.SEEK_END)
+            carry = b''
+            while pos > 0:
+                start = max(0, pos - PAGE_WINDOW)
+                f.seek(start)
+                buf = f.read(pos - start) + carry
+                if start > 0:
+                    nl = buf.find(b'\n')
+                    if nl < 0:
+                        carry = buf
+                        pos = start
+                        continue
+                    split = nl + 1
+                    carry = buf[:split]
+                    view = buf[split:]
+                else:
+                    carry = b''
+                    view = buf
+                if b'"cost-state"' in view:
+                    for raw in reversed(view.splitlines()):
+                        if b'"cost-state"' not in raw:
+                            continue
+                        try:
+                            entry = json.loads(raw)
+                        except ValueError:
+                            continue
+                        if isinstance(entry, dict) and entry.get('type') == 'cost-state' and isinstance(entry.get('totalCostUSD'), (int, float)):
+                            return float(entry['totalCostUSD'])
+                pos = start
+    except OSError:
+        return 0.0
+    return 0.0
 
 def message_parent(session_id: str, cwd: str, message_uuid: str) -> str | None:
     """The transcript entry a message follows, the last one a fork that stops before the message copies (`fork_session` copies up to and including the entry it is given); None for the first message."""
@@ -500,7 +567,10 @@ class Session:
         # The agents (subagent ids, '' for the main thread) told that their context passed --handoff-tokens, while it stays past it.
         self.handoff_told: set[str] = set()
         self.last_result: dict[str, Any] | None = None
-        self.cost_usd = 0.0
+        self.cost_base = 0.0
+        transcript = _resolve_session_file_path(self.id, self.config.cwd)
+        self.last_reported_cost = read_cost_state(transcript) if transcript else 0.0
+        self.cost_usd = self.last_reported_cost
         self.applied_name: str | None = None
         # The transcript's title, for lists: the custom title (set by renaming) or the one the CLI generates, else the first prompt. Read again when a turn takes in or ends a message.
         self.title: str | None = None
@@ -672,6 +742,13 @@ class Session:
 
     async def run(self) -> None:
         try:
+            transcript = _resolve_session_file_path(self.id, self.config.cwd)
+            if transcript:
+                disk_cost = read_cost_state(transcript)
+                if disk_cost < self.last_reported_cost:
+                    self.cost_base += self.last_reported_cost - disk_cost
+                self.last_reported_cost = disk_cost
+                self.cost_usd = self.cost_base + self.last_reported_cost
             async with ClaudeSDKClient(self.options()) as client:
                 self.client = client
                 pid = client._transport._process.pid
@@ -741,11 +818,19 @@ class Session:
 
     async def read(self, client: ClaudeSDKClient) -> None:
         async for message in client.receive_messages():
-            self.emit('message', to_jsonable(message))
+            payload = to_jsonable(message)
             target = None
+            turn_cost: float | None = None
+            if isinstance(message, ResultMessage):
+                turn_cost = self.record_cost(message.total_cost_usd)
+                payload['turn_cost_usd'] = turn_cost
+            elif isinstance(message, ConversationResetMessage):
+                self.cost_base += self.last_reported_cost
+                self.last_reported_cost = 0.0
+            self.emit('message', payload)
             if isinstance(message, ResultMessage):
                 target = self.on_limit(message.is_error) if self.limit_error is not None else None
-                self.on_result(message, relay=self.switching or target is not None)
+                self.on_result(message, turn_cost, relay=self.switching or target is not None)
             elif isinstance(message, (AssistantMessage, StreamEvent)):
                 # Subagents run alongside the turns of the main thread and are tracked as background tasks; a limit they run into still counts.
                 if message.parent_tool_use_id is None:
@@ -838,15 +923,26 @@ class Session:
         if self.title is None:
             self.refresh_title()
 
-    def on_result(self, message: ResultMessage, relay: bool = False) -> None:
+    def record_cost(self, reported: float | None) -> float | None:
+        """Derive a turn's cost from the CLI's cumulative `total_cost_usd` and update `cost_usd`. Hook-blocked turns can report 0 without resetting the CLI's counter, so a drop below the last reported total is treated as zero cost."""
+        if reported is None:
+            return None
+        if reported < self.last_reported_cost:
+            return 0.0
+        turn_cost = reported - self.last_reported_cost
+        self.last_reported_cost = reported
+        self.cost_usd = self.cost_base + self.last_reported_cost
+        return turn_cost
+
+    def on_result(self, message: ResultMessage, turn_cost: float | None, relay: bool = False) -> None:
         self.turn_active = self.turn_answering = False
-        self.cost_usd += message.total_cost_usd or 0.0
         self.last_result = {
             'subtype': message.subtype,
             'is_error': message.is_error,
             'result': message.result,
             'terminal_reason': message.terminal_reason,
             'total_cost_usd': message.total_cost_usd,
+            'turn_cost_usd': turn_cost,
             'num_turns': message.num_turns,
             'user_message_uuids': message.user_message_uuids,
         }

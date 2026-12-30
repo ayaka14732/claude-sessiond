@@ -66,7 +66,7 @@ CLI 只在 dry run 的响应中给出 `filesChanged`、`insertions` 与 `deletio
 
 - 私有方法 `_query._send_control_request` 与私有属性 `client._transport._process.pid`（见“内存与持久化”）。
 - `GET /sessions/{id}/agents` 用 SDK 的私有函数 `_resolve_subagents_dir`、`_collect_agent_files` 与 `_read_agent_metadata_sidecar` 找到子智能体的会话记录并读取旁边的 `agent-<id>.meta.json`；SDK 的公开接口只给出子智能体的 ID。`meta` 的字段由 CLI 决定，守护进程原样转发。
-- `/history` 用 SDK 的私有函数 `_resolve_session_file_path`、`_parse_transcript_entries`、`_build_conversation_chain`、`_is_visible_message` 与 `_to_session_message` 读取会话记录。SDK 的 `get_session_messages` 沿 `parentUuid` 回溯，而压缩边界的 `parentUuid` 为空，压缩之前的消息只由它的 `logicalParentUuid` 指向，因此只能读到最近一次压缩之后的部分；守护进程在构建链之前把每个压缩边界的 `parentUuid` 设为 `logicalParentUuid`。`logicalParentUuid` 有时指向 CLI 没有写入的消息（CLI 2.1.337），此时改用边界的 `compactMetadata.preservedSegment.tailUuid`，即压缩保留的最后一条消息；两者通常相同。压缩保留的消息仍在原来的位置，不在摘要之后重复写入。
+- `/history` 用 SDK 的私有函数 `_resolve_session_file_path`、`_parse_transcript_entries`、`_build_conversation_chain`、`_is_visible_message` 与 `_to_session_message` 读取会话记录。SDK 的 `get_session_messages` 沿 `parentUuid` 回溯，而压缩边界的 `parentUuid` 为空，压缩之前的消息只由它的 `logicalParentUuid` 指向，因此只能读到最近一次压缩之后的部分；守护进程在构建链之前把每个压缩边界的 `parentUuid` 设为 `logicalParentUuid`。`logicalParentUuid` 有时指向 CLI 没有写入的消息（CLI 2.1.337），此时改用边界的 `compactMetadata.preservedSegment.tailUuid`，即压缩保留的最后一条消息；两者通常相同。压缩保留的消息仍在原来的位置，不在摘要之后重复写入。另有一种断裂出现在 `UserPromptSubmit` hook 拦截排队消息（`promptKept: false`）之后：CLI 仍把紧随其后的助手消息的 `parentUuid` 指向那条未写入的消息，守护进程在构建链之前把它接到紧邻的 `blocked_by_hook` 系统记录上。
 - 从末尾或从某条消息往前分页时，`/history` 与 `/agents/{agent_id}/history`（另用私有函数 `_build_subagent_chain` 与 `_parent_ids_from_agent_metadata`）只读会话记录文件的一段，不够一页时再往前扩大，因此耗时与会话记录的总长无关。这依赖会话记录只追加写入、每条消息写在它所接续的消息之后：文件末尾一段中的对话链就是整条链的末尾。一次响应中并行的工具调用写成多条，SDK 的 `_build_conversation_chain` 要看到全部才能排好，所以多读 `PAGE_MARGIN` 条再截取。升级 SDK 后，用较长的会话记录比较分页的结果与整份读取的结果。
 - CLI 2.1.337 不为子智能体以同步方式派生的子智能体输出消息事件，它们的消息只在自己的会话记录中。
 - 交接提醒（`--handoff-tokens`）依赖 CLI 的以下行为：在子智能体中触发的 hook，输入带 `agent_id`；子智能体的会话记录在 `<会话记录去掉 .jsonl>/subagents/` 下，名为 `agent-<agent_id>.jsonl`；上下文用量为最近一条助手消息 usage 中 `input_tokens`、`cache_creation_input_tokens`、`cache_read_input_tokens` 与 `output_tokens` 之和，与 VS Code 插件的用量显示相同。`PostToolUse` hook 触发时，CLI 可能还没有写入发出这次调用的助手消息；往前读到压缩边界时，边界之前的用量已不代表当前的上下文，此时视为未知，等下一次工具调用。
@@ -74,6 +74,7 @@ CLI 只在 dry run 的响应中给出 `filesChanged`、`insertions` 与 `deletio
 - `background_tasks_changed` 不被 SDK 解析为专门的类型，守护进程从通用 `SystemMessage` 的 `data['tasks']` 读取列表；每个回合开始时的 `init` 系统消息。
 - Stop hook 输入中的 `session_crons`，以及 CronCreate、CronDelete、ScheduleWakeup 结果的结构。
 - 会话注册文件中的 `procStart` 与 `/proc/<pid>/stat` 第 22 个字段相同。
+- 流式输入模式下 `ResultMessage.total_cost_usd` 是当前对话的累计费用（恢复时由 CLI 从会话记录末尾的 `cost-state` 还原，`/clear` 触发 `ConversationResetMessage` 后归零）；守护进程据其与上次读数之差计算单回合费用 `turn_cost_usd`，被 hook 拦截等未进入查询循环的回合可能返回 0，不拉低基线。
 - [未解决的问题](issues.md)中各条的“确认方法”。
 
 ## 登录
